@@ -199,6 +199,52 @@ class Pipeline:
         self.device = config.device
         self.is_half = getattr(config, "is_half", False)
         self.autotune = Autotune()
+        # Kept between conversions: see `_f0_predictor` and `_load_index`.
+        self._predictor_name = None
+        self._predictor = None
+        self._index_path = None
+        self._index = None
+        self._big_npy = None
+
+    def _f0_predictor(self, name):
+        """
+        The RMVPE or FCPE pitch predictor, built on first use and kept for later conversions.
+
+        Building one reads its weights from disk and moves them to the device, which costs more
+        than a short conversion does. Only the last one used is kept, so changing f0_method
+        between conversions doesn't leave both on the device.
+
+        Args:
+            name: "rmvpe" or "fcpe".
+        """
+        if self._predictor_name != name:
+            self._predictor = self._predictor_name = None
+            predictor = FCPE if name == "fcpe" else RMVPE
+            self._predictor = predictor(
+                device=self.device, sample_rate=self.sample_rate, hop_size=self.window, models_dir=self.models_dir
+            )
+            self._predictor_name = name
+        return self._predictor
+
+    def _load_index(self, file_index):
+        """
+        The FAISS index at file_index and its vectors, read on first use and kept for later conversions.
+
+        A file that can't be read gives (None, None) and is tried again at the next conversion.
+
+        Args:
+            file_index: Path to the FAISS index file.
+        """
+        if self._index_path != file_index:
+            self._index_path = self._index = self._big_npy = None
+            try:
+                index = faiss.read_index(file_index)
+                big_npy = index.reconstruct_n(0, index.ntotal)
+            except Exception as error:
+                print(f"An error occurred reading the FAISS index: {error}")
+                return None, None
+            self._index_path, self._index, self._big_npy = file_index, index, big_npy
+        return self._index, self._big_npy
 
     def get_f0(
         self,
@@ -238,25 +284,13 @@ class Pipeline:
             )
             f0 = model.get_f0(x, self.f0_min, self.f0_max, p_len, "tiny")
             del model
-        elif f0_method == "rmvpe":
-            model = RMVPE(
-                device=self.device, sample_rate=self.sample_rate, hop_size=self.window, models_dir=self.models_dir
-            )
-            f0 = model.get_f0(x, filter_radius=filter_radius * 0.01)
-            del model
         elif f0_method == "fcpe":
-            model = FCPE(
-                device=self.device, sample_rate=self.sample_rate, hop_size=self.window, models_dir=self.models_dir
-            )
+            model = self._f0_predictor("fcpe")
             f0 = model.get_f0(x, p_len, filter_radius=filter_radius * 0.002)
-            del model
         else:
-            # Fallback to RMVPE if method is unknown
-            model = RMVPE(
-                device=self.device, sample_rate=self.sample_rate, hop_size=self.window, models_dir=self.models_dir
-            )
+            # RMVPE, which is also the fallback if the method is unknown
+            model = self._f0_predictor("rmvpe")
             f0 = model.get_f0(x, filter_radius=filter_radius * 0.01)
-            del model
 
         # f0 adjustments
         if f0_autotune is True:
@@ -450,12 +484,7 @@ class Pipeline:
             f0_autotune: Whether to apply autotune to the F0 contour.
         """
         if file_index != "" and os.path.exists(file_index) and index_rate > 0:
-            try:
-                index = faiss.read_index(file_index)
-                big_npy = index.reconstruct_n(0, index.ntotal)
-            except Exception as error:
-                print(f"An error occurred reading the FAISS index: {error}")
-                index = big_npy = None
+            index, big_npy = self._load_index(file_index)
         else:
             index = big_npy = None
         audio = signal.filtfilt(bh, ah, audio)
